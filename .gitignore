@@ -1,0 +1,28 @@
+# Secrets & local environment files (NEVER commit)
+.env
+.env.local
+.env.*.local
+infra/.env
+frontend/.env
+!**/.env.example
+!**/.env.sample
+*.pem
+*.key
+
+# Python virtualenvs & caches
+.venv/
+venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+
+# Node / frontend artifacts
+node_modules/
+frontend/build/
+frontend/dist/
+frontend/.react-router/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log

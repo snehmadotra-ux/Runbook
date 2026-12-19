@@ -1,0 +1,141 @@
+services:
+  # 1. PostgreSQL — shared instance (isolated DB per project; coding platform uses `openhands_poc`)
+  postgres:
+    image: postgres:17-alpine
+    container_name: coding-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: openhands_poc
+    ports:
+      # Staging port to avoid colliding with Windows Postgres on :5432.
+      # Switch to "5432:5432" after stopping the Windows instance.
+      - "${PG_HOST_PORT:-15432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # 2. HashiCorp Vault — shared instance (isolated KV v2 mount `coding-platform/` per project)
+  vault:
+    image: hashicorp/vault:1.18
+    container_name: coding-vault
+    cap_add:
+      - IPC_LOCK
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_DEV_ROOT_TOKEN_ID:-dev-root-token}
+      VAULT_DEV_LISTEN_ADDRESS: "0.0.0.0:8200"
+    ports:
+      # Staging port to avoid colliding with Windows Vault on :8200.
+      # Switch to "8200:8200" (and non-dev storage config for prod) after migration.
+      - "${VAULT_HOST_PORT:-18200}:8200"
+    volumes:
+      - vault_data:/vault/file
+    restart: unless-stopped
+
+  # 3. Keycloak — shared instance (isolated realm `coding-platform` per project)
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: coding-keycloak
+    command: ["start-dev"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      # Staging port to avoid colliding with Windows Keycloak on :8180.
+      # Switch to "8180:8080" after stopping the Windows instance.
+      - "${KEYCLOAK_HOST_PORT:-18180}:8080"
+    volumes:
+      - keycloak_data:/opt/keycloak/data
+    restart: unless-stopped
+
+  # 4. NATS JetStream — event fan-out & turn queue
+  nats:
+    image: nats:2-alpine
+    container_name: coding-nats
+    command: ["-js", "-m", "8222"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    restart: unless-stopped
+
+  # 5. LiteLLM — AI Gateway (virtual keys, budgets, OpenAI-compatible routing)
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    container_name: coding-litellm
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    volumes:
+      - ./litellm.config.yaml:/app/config.yaml:ro
+    ports:
+      - "4000:4000"
+    env_file:
+      - path: .env
+        required: false
+    restart: unless-stopped
+
+  # 6. OpenSandbox Server — 1 isolated sandbox per user
+  opensandbox:
+    image: opensandbox/server:latest
+    container_name: coding-opensandbox
+    environment:
+      - OPENSANDBOX_INSECURE_SERVER=YES
+    ports:
+      - "8090:8090"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ~/.sandbox.toml:/etc/opensandbox/config.toml:ro
+    restart: unless-stopped
+
+  # 7. Coding Service — standalone control plane + OpenHands /api/* passthrough
+  coding-service:
+    build:
+      context: ..
+      dockerfile: coding_service/Dockerfile
+    container_name: coding-service
+    environment:
+      CODING_PG_DSN: postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/openhands_poc
+      CODING_PG_POOL_SIZE: "20"
+      CODING_IDENTITY_MODE: ${CODING_IDENTITY_MODE:-dev}
+      KEYCLOAK_ISSUER_URL: ${KEYCLOAK_ISSUER_URL:-http://keycloak:8080/realms/coding-platform}
+      KEYCLOAK_AUDIENCE: ${KEYCLOAK_AUDIENCE:-coding-service}
+      CODING_CREDENTIAL_MODE: ${CODING_CREDENTIAL_MODE:-local}
+      VAULT_ADDR: ${VAULT_ADDR:-http://vault:8200}
+      VAULT_MOUNT: ${VAULT_MOUNT:-coding-platform}
+      VAULT_TOKEN: ${VAULT_TOKEN:-dev-root-token}
+      CODING_SANDBOX_MODE: ${CODING_SANDBOX_MODE:-local}
+      OPENSANDBOX_DOMAIN: opensandbox:8090
+      CODING_WORKER_THREADS: "30"
+      CODING_LLM_MODEL: ${CODING_LLM_MODEL:-openai/default-coder}
+      CODING_LLM_BASE_URL: ${CODING_LLM_BASE_URL:-http://litellm:4000/v1}
+      CODING_LLM_API_KEY: ${LITELLM_MASTER_KEY:-sk-dev-litellm}
+    ports:
+      - "${CODING_SERVICE_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # 8. Frontend (OpenHands Agent Canvas — prod static build served by nginx, ~10 MB RAM)
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile.prod
+      args:
+        VITE_BACKEND_BASE_URL: ${VITE_BACKEND_BASE_URL:-http://127.0.0.1:8000}
+        VITE_MOCK_API: "false"
+    container_name: coding-frontend
+    ports:
+      - "${FRONTEND_HOST_PORT:-3001}:80"
+    depends_on:
+      - coding-service
+    restart: unless-stopped
+
+volumes:
+  pg_data:
+  vault_data:
+  keycloak_data:

@@ -1,0 +1,471 @@
+/**
+ * Mock-LLM E2E tests: LLM profile management regressions.
+ *
+ * Covers two scenarios that previously had no end-to-end guard:
+ *
+ *   1. Active profile deletion + reconciliation:
+ *      The active LLM profile IS deletable (the PR #1127 disable-guard was
+ *      removed). Deleting it must not strand the app: useEnsureActiveProfile
+ *      promotes a remaining profile to active in local mode, so a usable LLM
+ *      is always selected. This test verifies delete is enabled and that the
+ *      remaining profile becomes active.
+ *
+ *   2. Same-model profile identity (PR #1123):
+ *      When two profiles share the same underlying model, the chat
+ *      header must display the correct profile name — the one the
+ *      user selected, not the first alphabetical match. The fix
+ *      stamps the active profile name on client-side conversation
+ *      metadata at creation and on per-conversation switches.
+ *
+ *   3. OpenHands provider hidden base_url preservation:
+ *      A base_url typed in Advanced view is still real profile data after
+ *      switching to Basic. Re-saving from Basic without changing the model
+ *      must preserve that hidden value.
+ */
+
+import { test, expect } from "@playwright/test";
+import {
+  BACKEND_URL,
+  SESSION_API_KEY,
+  seedLocalStorage,
+  routeSessionApiKey,
+  dismissAnalyticsModal,
+  waitForTestId,
+  getConversationIdFromURL,
+  waitForNonUserMessageText,
+  deleteConversation,
+  registerTrajectory,
+  activateTrajectory,
+  resetMockLLM,
+  setChatInput,
+  waitForPath,
+  createProfileViaUI,
+  editProfileViaUI,
+  deleteProfileIfExists,
+  activateProfileViaUI,
+  ensureMockLLMAgentProfile,
+  openAgentProfileEditor,
+  listLlmProfiles,
+} from "../utils/mock-llm-helpers";
+
+const MOCK_MODEL = "openai/mock-test-model";
+
+/**
+ * Read-only helper: fetch a profile's persisted config via the API.
+ * Used to verify that UI-driven saves persisted the expected values.
+ */
+async function getProfileConfig(
+  request: import("@playwright/test").APIRequestContext,
+  name: string,
+): Promise<Record<string, unknown>> {
+  const resp = await request.get(
+    `${BACKEND_URL}/api/profiles/${encodeURIComponent(name)}`,
+    {
+      headers: {
+        "X-Session-API-Key": SESSION_API_KEY,
+        "X-Expose-Secrets": "encrypted",
+      },
+    },
+  );
+  expect(resp.ok(), `GET /api/profiles/${name}: ${resp.status()}`).toBe(true);
+  const data = await resp.json();
+  return (data.config ?? {}) as Record<string, unknown>;
+}
+
+test.describe.configure({ mode: "serial" });
+
+// ═══════════════════════════════════════════════════════════════════════
+// Test 1 — Active profile deletion guard (PR #1127)
+// ═══════════════════════════════════════════════════════════════════════
+
+test.describe("active profile deletion + reconciliation", () => {
+  const ACTIVE_PROFILE = "deletion-guard-active";
+  const INACTIVE_PROFILE = "deletion-guard-inactive";
+
+  test.beforeEach(async ({ page }) => {
+    await seedLocalStorage(page);
+  });
+
+  test.afterAll(async ({ browser }) => {
+    // Best-effort cleanup via UI
+    const page = await browser.newPage();
+    try {
+      await seedLocalStorage(page);
+      await ensureMockLLMAgentProfile(page.request);
+      await openAgentProfileEditor(page, "default");
+      await deleteProfileIfExists(page, ACTIVE_PROFILE);
+      await deleteProfileIfExists(page, INACTIVE_PROFILE);
+    } catch {
+      // best-effort
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("active profile is deletable and reconciliation activates another profile", async ({
+    page,
+  }) => {
+    // ── Setup: create two profiles via the UI, activate one ──
+    await ensureMockLLMAgentProfile(page.request);
+    await openAgentProfileEditor(page, "default");
+
+    // Clean up any leftover profiles from prior runs
+    await deleteProfileIfExists(page, ACTIVE_PROFILE);
+    await deleteProfileIfExists(page, INACTIVE_PROFILE);
+
+    // Create both profiles through the agent editor
+    await createProfileViaUI(page, {
+      profileName: ACTIVE_PROFILE,
+      model: MOCK_MODEL,
+    });
+    await createProfileViaUI(page, {
+      profileName: INACTIVE_PROFILE,
+      model: MOCK_MODEL,
+    });
+
+    // Activate the first profile through the UI. That saves the default
+    // agent and returns to the Agents list, so open its editor again.
+    await activateProfileViaUI(page, ACTIVE_PROFILE);
+    await openAgentProfileEditor(page, "default");
+
+    const editButton = (name: string) =>
+      page.getByTestId(`agent-profile-llm-choices-edit-${name}`);
+    const deleteButton = (name: string) =>
+      page.getByTestId(`agent-profile-llm-choices-delete-${name}`);
+    const defaultChoice = (name: string) =>
+      page.getByTestId(`agent-profile-default-llm-${name}`);
+
+    // ── Delete is now enabled on the active profile (the #1127 guard was
+    //    removed; useEnsureActiveProfile keeps a profile active instead) ──
+    await test.step("active profile: delete button is enabled", async () => {
+      await expect(
+        deleteButton(ACTIVE_PROFILE),
+        "Delete button should be present on the active profile's row",
+      ).toBeVisible({ timeout: 15_000 });
+      await expect(
+        deleteButton(ACTIVE_PROFILE),
+        "Delete should be enabled for the active profile",
+      ).toBeEnabled();
+
+      // Edit and the default choice should still be present
+      await expect(editButton(ACTIVE_PROFILE)).toBeVisible();
+      await expect(defaultChoice(ACTIVE_PROFILE)).toBeChecked();
+    });
+
+    // ── Delete is enabled on an inactive profile too ──
+    await test.step("inactive profile: delete button is enabled", async () => {
+      await expect(deleteButton(INACTIVE_PROFILE)).toBeEnabled();
+      await expect(defaultChoice(INACTIVE_PROFILE)).not.toBeChecked();
+    });
+
+    // ── Deleting the active profile reconciles to a remaining one ──
+    await test.step("deleting the active profile activates the remaining profile", async () => {
+      await deleteButton(ACTIVE_PROFILE).click();
+
+      // Confirm in the delete modal, and let the delete finish: it first moves
+      // the `default` agent profile off this LLM profile.
+      const confirm = page.getByTestId("delete-profile-confirm");
+      await confirm.click();
+      await expect(confirm).toBeHidden({ timeout: 30_000 });
+
+      await expect(editButton(INACTIVE_PROFILE)).toBeVisible();
+      await expect(editButton(ACTIVE_PROFILE)).toHaveCount(0, {
+        timeout: 30_000,
+      });
+
+      // A remaining profile is active: the app never strands itself without
+      // an LLM while one is saved.
+      const expectRemainingProfileActive = () =>
+        expect
+          .poll(
+            async () => {
+              const { names, active } = await listLlmProfiles(page.request);
+              return (
+                !names.includes(ACTIVE_PROFILE) &&
+                names.includes(INACTIVE_PROFILE) &&
+                active !== null &&
+                names.includes(active)
+              );
+            },
+            {
+              message: "a remaining LLM profile should be the active one",
+              timeout: 30_000,
+            },
+          )
+          .toBe(true);
+      await expectRemainingProfileActive();
+
+      await openAgentProfileEditor(page, "default");
+      await expect(editButton(INACTIVE_PROFILE)).toBeVisible({
+        timeout: 30_000,
+      });
+      await expect(editButton(ACTIVE_PROFILE)).toHaveCount(0);
+      await expectRemainingProfileActive();
+    });
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Test 2 — Same-model profile identity (PR #1123)
+// ═══════════════════════════════════════════════════════════════════════
+
+test.describe("same-model profile identity", () => {
+  // Two profiles with DIFFERENT names but the SAME underlying model.
+  // Alphabetically, PROFILE_ALPHA < PROFILE_BETA — before the fix,
+  // the UI would always show PROFILE_ALPHA regardless of which was active.
+  const PROFILE_ALPHA = "aaa-profile-alpha";
+  const PROFILE_BETA = "zzz-profile-beta";
+  const SHARED_MODEL = "openai/mock-test-model";
+  const REPLY_TOKEN = "PROFILE_IDENTITY_REPLY_OK";
+
+  const conversationIds = new Set<string>();
+
+  test.beforeEach(async ({ page }) => {
+    await seedLocalStorage(page);
+  });
+
+  test.afterEach(async ({ request }) => {
+    for (const id of Array.from(conversationIds)) {
+      try {
+        await deleteConversation(request, id);
+        conversationIds.delete(id);
+      } catch {
+        // best-effort
+      }
+    }
+  });
+
+  test.afterAll(async ({ request, browser }) => {
+    // Best-effort cleanup via UI
+    const page = await browser.newPage();
+    try {
+      await seedLocalStorage(page);
+      await ensureMockLLMAgentProfile(page.request);
+      await openAgentProfileEditor(page, "default");
+      await deleteProfileIfExists(page, PROFILE_ALPHA);
+      await deleteProfileIfExists(page, PROFILE_BETA);
+    } catch {
+      // best-effort
+    } finally {
+      await page.close();
+    }
+    try {
+      await resetMockLLM(request);
+    } catch {
+      // best-effort
+    }
+  });
+
+  test("chat header shows the correct profile when two profiles share the same model", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(120_000);
+
+    // ── Setup: create both profiles with the same model via the UI,
+    //    then activate BETA through the default agent ──
+    await ensureMockLLMAgentProfile(page.request);
+    await openAgentProfileEditor(page, "default");
+
+    await deleteProfileIfExists(page, PROFILE_ALPHA);
+    await deleteProfileIfExists(page, PROFILE_BETA);
+
+    await createProfileViaUI(page, {
+      profileName: PROFILE_ALPHA,
+      model: SHARED_MODEL,
+    });
+    await createProfileViaUI(page, {
+      profileName: PROFILE_BETA,
+      model: SHARED_MODEL,
+    });
+    await activateProfileViaUI(page, PROFILE_BETA);
+    // A launch from the named agent profile runs its llm_profile_ref, not the
+    // standalone active LLM profile, so point it at BETA too.
+    await ensureMockLLMAgentProfile(page.request, PROFILE_BETA);
+
+    // Register a trajectory for the conversation.
+    // Turn 0 is padding: the agent-server makes an internal LLM call
+    // (condenser/skill-analysis) before the agent's main loop starts.
+    await registerTrajectory(request, "profile-identity", [
+      { text: "" }, // padding for internal condenser call
+      { text: REPLY_TOKEN },
+    ]);
+    await activateTrajectory(request, "profile-identity");
+
+    // ── Start a conversation ──
+    await routeSessionApiKey(page);
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await dismissAnalyticsModal(page);
+    await waitForTestId(page, "home-chat-launcher");
+
+    await setChatInput(page, "Test profile identity.");
+    await page.getByTestId("submit-button").click();
+    await waitForPath(page, /\/conversations\/.+/, 30_000);
+
+    const conversationId = getConversationIdFromURL(page);
+    conversationIds.add(conversationId);
+
+    // Wait for the agent to reply so the conversation is fully established
+    await waitForNonUserMessageText(page, REPLY_TOKEN, 30_000);
+
+    // ── Verify: profile switcher shows BETA, not ALPHA ──
+    await test.step("profile switcher shows the correct profile name", async () => {
+      // In a local OpenHands conversation the chat input renders the
+      // combined Agent + Model picker, whose label includes the active
+      // LLM profile name.
+      const profilePicker = page.getByTestId("chat-input-agent-model-picker");
+      await expect(profilePicker).toBeVisible({ timeout: 10_000 });
+      // The picker's visible text should contain PROFILE_BETA.
+      // Before the fix (PR #1123), it would show PROFILE_ALPHA because
+      // profiles were matched by model name and .find() returned the
+      // first alphabetical match.
+      await expect(profilePicker).toContainText(PROFILE_BETA, {
+        timeout: 10_000,
+      });
+    });
+
+    // ── Verify: profile identity survives a page reload ──
+    await test.step("profile identity persists after page reload", async () => {
+      await page.reload({ waitUntil: "domcontentloaded" });
+
+      // Re-wait for the conversation to load
+      await waitForNonUserMessageText(page, REPLY_TOKEN, 30_000);
+
+      const profilePicker = page.getByTestId("chat-input-agent-model-picker");
+      await expect(profilePicker).toBeVisible({ timeout: 10_000 });
+      await expect(
+        profilePicker,
+        "Profile identity should persist across page reloads",
+      ).toContainText(PROFILE_BETA, { timeout: 10_000 });
+    });
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Test 3 — OpenHands provider hidden base_url preservation
+// ═══════════════════════════════════════════════════════════════════════
+
+test.describe("OpenHands provider hidden base_url preservation", () => {
+  // The public OpenHands provider model remains the profile identity, but a
+  // custom Advanced base_url is still user data. A same-model Basic save must
+  // not wipe it just because the field is invisible in that view.
+  const OPENHANDS_PROFILE = "openhands-basic-save-test";
+  const OPENHANDS_MODEL = "openhands/claude-opus-4-5-20251101";
+  const LEGACY_TRANSPORT_MODEL = "litellm_proxy/claude-opus-4-5-20251101";
+  const EXPECTED_OPENHANDS_MODELS = [OPENHANDS_MODEL, LEGACY_TRANSPORT_MODEL];
+  const CUSTOM_BASE_URL = "https://custom-openhands-proxy.example/v1";
+
+  test.beforeEach(async ({ page }) => {
+    await seedLocalStorage(page);
+  });
+
+  test.afterAll(async ({ browser }) => {
+    const page = await browser.newPage();
+    try {
+      await seedLocalStorage(page);
+      await ensureMockLLMAgentProfile(page.request);
+      await openAgentProfileEditor(page, "default");
+      await deleteProfileIfExists(page, OPENHANDS_PROFILE);
+    } catch {
+      // best-effort
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("re-saving an OpenHands profile from Basic view preserves hidden base_url", async ({
+    page,
+    request,
+  }) => {
+    // ── Setup: create a public OpenHands profile with a custom base_url through
+    // Advanced view. The value becomes hidden after switching to Basic, but it
+    // is still part of the profile unless the model changes. ──
+    await routeSessionApiKey(page);
+    // agent-server >= 1.43 pre-flights every profile save with a 1-token
+    // completion through the submitted config. CUSTOM_BASE_URL is a
+    // placeholder host by design — this test is about the value surviving a
+    // Basic-view re-save, not about reaching it — so answer the check from
+    // the browser instead of letting the SDK retry an unreachable host past
+    // the canvas's 30 s validation budget. Registered after
+    // routeSessionApiKey(): Playwright routes are LIFO, and that handler
+    // `continue()`s every backend request it sees first.
+    await page.route("**/api/profiles/*/validate", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ valid: true, error: null }),
+      }),
+    );
+    await ensureMockLLMAgentProfile(page.request);
+    await openAgentProfileEditor(page, "default");
+
+    const { names } = await listLlmProfiles(request);
+    if (names.includes(OPENHANDS_PROFILE)) {
+      await editProfileViaUI(page, {
+        profileName: OPENHANDS_PROFILE,
+        model: OPENHANDS_MODEL,
+        baseUrl: CUSTOM_BASE_URL,
+      });
+    } else {
+      await createProfileViaUI(page, {
+        profileName: OPENHANDS_PROFILE,
+        model: OPENHANDS_MODEL,
+        baseUrl: CUSTOM_BASE_URL,
+      });
+    }
+
+    // The profile opens in the agent editor's LLM profile dialog.
+    const editor = page.getByTestId("agent-inline-llm-editor");
+
+    await test.step("open profile in edit mode", async () => {
+      await page
+        .getByTestId(`agent-profile-llm-choices-edit-${OPENHANDS_PROFILE}`)
+        .click();
+
+      await expect(editor.getByTestId("profile-name-input")).toHaveValue(
+        OPENHANDS_PROFILE,
+        { timeout: 10_000 },
+      );
+    });
+
+    await test.step("switch to Basic view and save without changing model", async () => {
+      // Click the Basic toggle explicitly so the save path exercises the view
+      // that hides base_url without changing the selected model.
+      const basicToggle = editor.getByTestId("sdk-section-basic-toggle");
+      if (await basicToggle.isVisible().catch(() => false)) {
+        await basicToggle.click();
+      }
+
+      const apiKeyInput = editor.getByTestId("llm-api-key-input");
+      await expect(apiKeyInput).toBeVisible({ timeout: 10_000 });
+      await apiKeyInput.click();
+      await apiKeyInput.fill("mock-api-key-for-basic-resave");
+
+      const saveButton = editor.getByTestId("save-profile-btn");
+      await expect(saveButton).toBeEnabled({ timeout: 10_000 });
+      await saveButton.click();
+
+      await expect(editor).toBeHidden({ timeout: 45_000 });
+    });
+
+    // ── Verify: Basic-tab save preserved the hidden custom base_url ──
+    await test.step("verify base_url is preserved after save", async () => {
+      const config = await getProfileConfig(request, OPENHANDS_PROFILE);
+      expect(
+        config.base_url,
+        "Basic-tab re-save without a model change must not clear hidden base_url",
+      ).toBe(CUSTOM_BASE_URL);
+      expect(EXPECTED_OPENHANDS_MODELS).toContain(config.model);
+    });
+
+    await test.step("profile survives page reload", async () => {
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await waitForTestId(page, "add-agent-profile");
+
+      // Re-read via API to confirm persistence is durable
+      const config = await getProfileConfig(request, OPENHANDS_PROFILE);
+      expect(config.base_url).toBe(CUSTOM_BASE_URL);
+      expect(EXPECTED_OPENHANDS_MODELS).toContain(config.model);
+    });
+  });
+});

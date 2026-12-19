@@ -1,0 +1,9 @@
+model_list:
+  # Put GEMINI_API_KEY=... and LITELLM_MASTER_KEY=... in infra/.env
+  - model_name: default-coder
+    litellm_params:
+      model: gemini/gemini-2.5-flash
+      api_key: os.environ/GEMINI_API_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

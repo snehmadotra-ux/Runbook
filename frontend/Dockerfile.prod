@@ -1,0 +1,21 @@
+# Lightweight production-only build for OpenHands Agent Canvas (no dev server / HMR).
+FROM node:24-alpine AS build
+WORKDIR /app
+
+ARG VITE_BACKEND_BASE_URL=http://127.0.0.1:8000
+ARG VITE_MOCK_API=false
+ENV VITE_BACKEND_BASE_URL=${VITE_BACKEND_BASE_URL}
+ENV VITE_MOCK_API=${VITE_MOCK_API}
+ENV NODE_OPTIONS="--max-old-space-size=1536"
+
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY . .
+RUN npm run build:app
+
+FROM nginx:alpine AS runtime
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/build /usr/share/nginx/html
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]
